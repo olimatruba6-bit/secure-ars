@@ -1,0 +1,57 @@
+SQL> EXEC DBMS_AUDIT_MGMT.FLUSH_UNIFIED_AUDIT_TRAIL;
+BEGIN DBMS_AUDIT_MGMT.FLUSH_UNIFIED_AUDIT_TRAIL; END;
+
+                      *
+ERROR at line 1:
+ORA-06550: line 1, column 23: 
+PLS-00302: component 'FLUSH_UNIFIED_AUDIT_TRAIL' must be declared 
+ORA-06550: line 1, column 7: 
+PL/SQL: Statement ignored 
+Help: https://docs.oracle.com/error-help/db/ora-06550/ 
+
+
+SQL> COLUMN dbusername FORMAT A12
+SQL> COLUMN client_identifier FORMAT A12
+SQL> COLUMN fga_policy_name FORMAT A22
+SQL> COLUMN sql_text FORMAT A60
+SQL> SELECT TO_CHAR(event_timestamp,'HH24:MI:SS') AS t, dbusername, client_identifier, fga_policy_name, SUBSTR(sql_text,1,60) AS sql_text FROM unified_audit_trail WHERE fga_policy_name = 'ARS_FGA_NATIONAL_ID' ORDER BY event_timestamp DESC FETCH FIRST 6 ROWS ONLY;
+
+T        DBUSERNAME   CLIENT_IDENT FGA_POLICY_NAME        SQL_TEXT                                                                                                                                      
+-------- ------------ ------------ ---------------------- ------------------------------------------------------------                                                                                  
+14:46:16 APP_USER     lec06        ARS_FGA_NATIONAL_ID    SELECT e.enrollment_id, s.student_id, s.full_name, e.grade F                                                                                  
+14:45:55 APP_USER     lec06        ARS_FGA_NATIONAL_ID    SELECT e.enrollment_id, s.student_id, s.full_name, e.grade F                                                                                  
+14:45:31 APP_USER     stu150       ARS_FGA_NATIONAL_ID    SELECT student_id, full_name, national_id, dob, phone FROM v                                                                                  
+14:45:31 APP_USER     stu150       ARS_FGA_NATIONAL_ID    SELECT student_id, full_name, national_id, dob, phone FROM v                                                                                  
+14:45:14 APP_USER     reg01        ARS_FGA_NATIONAL_ID    SELECT student_id, full_name, national_id, dob, phone FROM v                                                                                  
+14:45:14 APP_USER     reg01        ARS_FGA_NATIONAL_ID    SELECT student_id, full_name, national_id, dob, phone FROM v                                                                                  
+
+6 rows selected.
+
+SQL> SELECT TO_CHAR(event_timestamp,'HH24:MI:SS') AS t, dbusername, client_identifier, action_name, object_name FROM unified_audit_trail WHERE unified_audit_policies LIKE '%ARS_DATA_CHANGES_POL%' ORDER BY event_timestamp DESC FETCH FIRST 6 ROWS ONLY;
+
+T        DBUSERNAME   CLIENT_IDENT ACTION_NAME                                                                                                                                                          
+-------- ------------ ------------ ----------------------------------------------------------------                                                                                                     
+OBJECT_NAME                                                                                                                                                                                             
+--------------------------------------------------------------------------------------------------------------------------------                                                                        
+14:46:16 APP_USER     lec06        UPDATE                                                                                                                                                               
+ENROLLMENTS                                                                                                                                                                                             
+                                                                                                                                                                                                        
+01:10:35 APP_USER     reg02        UPDATE                                                                                                                                                               
+ENROLLMENTS                                                                                                                                                                                             
+                                                                                                                                                                                                        
+01:10:33 APP_USER     lec06        UPDATE                                                                                                                                                               
+ENROLLMENTS                                                                                                                                                                                             
+                                                                                                                                                                                                        
+01:09:33 SYS                       DELETE                                                                                                                                                               
+SECURITY_EVENTS                                                                                                                                                                                         
+                                                                                                                                                                                                        
+01:09:33 SYS                       DELETE                                                                                                                                                               
+GRADE_AUDIT                                                                                                                                                                                             
+                                                                                                                                                                                                        
+00:59:56 APP_USER     reg02        UPDATE                                                                                                                                                               
+ENROLLMENTS                                                                                                                                                                                             
+                                                                                                                                                                                                        
+
+6 rows selected.
+
+SQL> SPOOL OFF

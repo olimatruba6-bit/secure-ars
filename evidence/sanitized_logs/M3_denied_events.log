@@ -1,0 +1,17 @@
+---- T4 / T5: refused attempts written to SECURITY_EVENTS (newest first)
+
+T              ACTOR      EVENT_TYPE     OUTCOME  DETAILS                                                                                                                                               
+-------------- ---------- -------------- -------- --------------------------------------------------------------------------------                                                                      
+12-21 16:00:20 reg01      ACCESS_DENIED  DENIED   role not permitted: GET /api/auditor/events                                                                                                           
+12-21 16:00:19 aud01      ACCESS_DENIED  DENIED   role not permitted: GET /api/registrar/students                                                                                                       
+12-21 16:00:19 aud01      ACCESS_DENIED  DENIED   role not permitted: POST /api/lecturer/offerings/1/grades                                                                                             
+12-21 16:00:19 reg01      ACCESS_DENIED  DENIED   self-review of grade-change request #182                                                                                                              
+12-21 16:00:19 lec06      ACCESS_DENIED  DENIED   grade edit on closed offering 461 (SUBMITTED)                                                                                                         
+12-21 16:00:19 lec01      ACCESS_DENIED  DENIED   offering 446 is not owned by this lecturer                                                                                                            
+12-21 16:00:19 lec01      ACCESS_DENIED  DENIED   offering 446 is not owned by this lecturer                                                                                                            
+12-21 16:00:19 stu001     ACCESS_DENIED  DENIED   role not permitted: GET /api/lecturer/offerings                                                                                                       
+12-21 16:00:19 stu001     ACCESS_DENIED  DENIED   role not permitted: GET /api/auditor/events                                                                                                           
+12-21 16:00:19 stu001     ACCESS_DENIED  DENIED   role not permitted: GET /api/registrar/students                                                                                                       
+
+10 rows selected.
+

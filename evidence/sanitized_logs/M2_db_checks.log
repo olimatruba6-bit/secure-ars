@@ -1,0 +1,225 @@
+SQL> PROMPT ===== M2 database checks =====
+===== M2 database checks =====
+SQL> SELECT SYS_CONTEXT('USERENV','CON_NAME') AS container, TO_CHAR(SYSDATE,'YYYY-MM-DD HH24:MI') AS run_time FROM dual;
+
+CONTAINER
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+RUN_TIME
+----------------
+FREEPDB1
+2026-12-12 02:15
+
+
+SQL> ALTER SESSION SET CURRENT_SCHEMA = ARS_OWNER;
+
+Session altered.
+
+SQL> @db/99_m2_checks.sql
+SQL> -- =====================================================================
+SQL> -- 99_m2_checks.sql  -  database-side checks for the M2 test log (cases M05, M06 and the audit trigger).
+SQL> -- Run as SYS with CURRENT_SCHEMA = ARS_OWNER (run_all_m2.sql does this).
+SQL> -- Lines marked EXPECTED ORA-xxxxx are negative tests: the error IS the correct result.
+SQL> -- =====================================================================
+SQL> SET ECHO ON
+SQL> WHENEVER SQLERROR CONTINUE
+SQL> SET LINESIZE 200
+SQL> SET PAGESIZE 100
+SQL> 
+SQL> PROMPT ---- M05: seed volumes (required: 200 / 15 / 40 / 40 / 400 / 218)
+---- M05: seed volumes (required: 200 / 15 / 40 / 40 / 400 / 218)
+SQL> SELECT 'STUDENTS' AS entity, COUNT(*) AS n FROM students
+  2  UNION ALL SELECT 'LECTURERS',  COUNT(*) FROM lecturers
+  3  UNION ALL SELECT 'COURSES',    COUNT(*) FROM courses
+  4  UNION ALL SELECT 'SECTIONS',   COUNT(*) FROM course_offerings
+  5  UNION ALL SELECT 'ENROLMENTS', COUNT(*) FROM enrollments
+  6  UNION ALL SELECT 'ACCOUNTS',   COUNT(*) FROM app_users;
+
+ENTITY              N
+---------- ----------
+STUDENTS          200
+LECTURERS          15
+COURSES            40
+SECTIONS           40
+ENROLMENTS        400
+ACCOUNTS          218
+
+6 rows selected.
+
+SQL> 
+SQL> PROMPT ---- objects: 9 tables expected
+---- objects: 9 tables expected
+SQL> SELECT table_name FROM dba_tables WHERE owner = 'ARS_OWNER' ORDER BY 1;
+
+TABLE_NAME
+--------------------------------------------------------------------------------------------------------------------------------
+APP_USERS
+COURSES
+COURSE_OFFERINGS
+ENROLLMENTS
+GRADE_AUDIT
+GRADE_CHANGE_REQUESTS
+LECTURERS
+SECURITY_EVENTS
+STUDENTS
+
+9 rows selected.
+
+SQL> 
+SQL> PROMPT ---- objects: package, package body and trigger must all be VALID
+---- objects: package, package body and trigger must all be VALID
+SQL> SELECT object_name, object_type, status FROM dba_objects
+  2   WHERE owner = 'ARS_OWNER' AND object_type IN ('PACKAGE','PACKAGE BODY','TRIGGER') ORDER BY 2, 1;
+
+OBJECT_NAME                                                                                                                      OBJECT_TYPE             STATUS
+-------------------------------------------------------------------------------------------------------------------------------- ----------------------- -------
+ARS_AUDIT_CTX                                                                                                                    PACKAGE                 VALID
+ARS_AUDIT_CTX                                                                                                                    PACKAGE BODY            VALID
+TRG_ENROLLMENTS_GRADE_AUDIT                                                                                                      TRIGGER                 VALID
+
+SQL> 
+SQL> PROMPT ---- invalid objects: expected no rows
+---- invalid objects: expected no rows
+SQL> SELECT object_name, object_type FROM dba_objects WHERE owner = 'ARS_OWNER' AND status <> 'VALID';
+
+no rows selected
+
+SQL> 
+SQL> PROMPT ---- accounts per role (STUDENT 200, LECTURER 15, REGISTRAR 2, AUDITOR 1) and the disabled one
+---- accounts per role (STUDENT 200, LECTURER 15, REGISTRAR 2, AUDITOR 1) and the disabled one
+SQL> SELECT app_role, COUNT(*) AS n, SUM(CASE WHEN active = 0 THEN 1 ELSE 0 END) AS disabled FROM app_users GROUP BY app_role ORDER BY 1;
+
+APP_ROLE                      N   DISABLED
+-------------------- ---------- ----------
+AUDITOR                       1          0
+LECTURER                     15          0
+REGISTRAR                     2          0
+STUDENT                     200          1
+
+SQL> 
+SQL> PROMPT ---- sections per status (OPEN 20, SUBMITTED 10, PUBLISHED 10)
+---- sections per status (OPEN 20, SUBMITTED 10, PUBLISHED 10)
+SQL> SELECT status, COUNT(*) AS n FROM course_offerings GROUP BY status ORDER BY 1;
+
+STATUS                N
+------------ ----------
+OPEN                 20
+PUBLISHED            10
+SUBMITTED            10
+
+SQL> 
+SQL> PROMPT ---- M06: constraint tests (each EXPECTED to fail)
+---- M06: constraint tests (each EXPECTED to fail)
+SQL> PROMPT EXPECTED ORA-00001: duplicate enrolment (student + section)
+EXPECTED ORA-00001: duplicate enrolment (student + section)
+SQL> INSERT INTO enrollments (student_id, offering_id)
+  2    SELECT student_id, offering_id FROM enrollments FETCH FIRST 1 ROW ONLY;
+INSERT INTO enrollments (student_id, offering_id)
+*
+ERROR at line 1:
+ORA-00001: unique constraint (ARS_OWNER.UQ_ENROLL_STUDENT_OFFERING) violated on table ARS_OWNER.ENROLLMENTS columns (STUDENT_ID, OFFERING_ID)
+ORA-03301: (ORA-00001 details) row with column values (STUDENT_ID:1, OFFERING_ID:1) already exists
+Help: https://docs.oracle.com/error-help/db/ora-00001/
+
+
+SQL> PROMPT EXPECTED ORA-02290: grade outside 0-100
+EXPECTED ORA-02290: grade outside 0-100
+SQL> UPDATE enrollments SET grade = 101 WHERE enrollment_id = (SELECT MIN(enrollment_id) FROM enrollments);
+UPDATE enrollments SET grade = 101 WHERE enrollment_id = (SELECT MIN(enrollment_id) FROM enrollments)
+*
+ERROR at line 1:
+ORA-02290: check constraint (ARS_OWNER.CK_ENROLL_GRADE) violated
+Help: https://docs.oracle.com/error-help/db/ora-02290/
+
+
+SQL> PROMPT EXPECTED ORA-02290: credit hours outside 1-6
+EXPECTED ORA-02290: credit hours outside 1-6
+SQL> INSERT INTO courses (code, title, credit_hours) VALUES ('ZZ999', 'Constraint test', 9);
+INSERT INTO courses (code, title, credit_hours) VALUES ('ZZ999', 'Constraint test', 9)
+*
+ERROR at line 1:
+ORA-02290: check constraint (ARS_OWNER.CK_COURSES_CREDIT) violated
+Help: https://docs.oracle.com/error-help/db/ora-02290/
+
+
+SQL> PROMPT EXPECTED ORA-02292: cannot delete a student that has enrolments (no cascade)
+EXPECTED ORA-02292: cannot delete a student that has enrolments (no cascade)
+SQL> DELETE FROM students WHERE student_id = (SELECT MIN(student_id) FROM enrollments);
+DELETE FROM students WHERE student_id = (SELECT MIN(student_id) FROM enrollments)
+*
+ERROR at line 1:
+ORA-02292: integrity constraint (ARS_OWNER.FK_ENROLL_STUDENT) violated - child record found
+Help: https://docs.oracle.com/error-help/db/ora-02292/
+
+
+SQL> PROMPT EXPECTED ORA-02290: student account without a student link (role/identity rule)
+EXPECTED ORA-02290: student account without a student link (role/identity rule)
+SQL> INSERT INTO app_users (username, password_hash, app_role) VALUES ('bad.student', 'x', 'STUDENT');
+INSERT INTO app_users (username, password_hash, app_role) VALUES ('bad.student', 'x', 'STUDENT')
+*
+ERROR at line 1:
+ORA-02290: check constraint (ARS_OWNER.CK_APP_USERS_IDENTITY) violated
+Help: https://docs.oracle.com/error-help/db/ora-02290/
+
+
+SQL> PROMPT EXPECTED ORA-02290: a grade-change request approved by its own requester (four-eyes rule)
+EXPECTED ORA-02290: a grade-change request approved by its own requester (four-eyes rule)
+SQL> INSERT INTO grade_change_requests (enrollment_id, proposed_grade, reason, requested_by, reviewed_by, status, reviewed_at)
+  2    SELECT (SELECT MIN(enrollment_id) FROM enrollments), 50, 'four eyes test', u.user_id, u.user_id, 'APPROVED', SYSTIMESTAMP
+  3  	 FROM app_users u WHERE u.username = 'reg01';
+INSERT INTO grade_change_requests (enrollment_id, proposed_grade, reason, requested_by, reviewed_by, status, reviewed_at)
+*
+ERROR at line 1:
+ORA-02290: check constraint (ARS_OWNER.CK_GCR_FOUR_EYES) violated
+Help: https://docs.oracle.com/error-help/db/ora-02290/
+
+
+SQL> ROLLBACK;
+
+Rollback complete.
+
+SQL> 
+SQL> PROMPT ---- audit trigger: changing a grade must create exactly one GRADE_AUDIT row (then rolled back)
+---- audit trigger: changing a grade must create exactly one GRADE_AUDIT row (then rolled back)
+SQL> SELECT COUNT(*) AS audit_rows_before FROM grade_audit;
+
+AUDIT_ROWS_BEFORE
+-----------------
+                4
+
+SQL> UPDATE enrollments SET grade = grade + 1
+  2   WHERE enrollment_id = (SELECT MIN(enrollment_id) FROM enrollments WHERE grade IS NOT NULL AND grade < 100);
+
+1 row updated.
+
+SQL> SELECT COUNT(*) AS audit_rows_after FROM grade_audit;
+
+AUDIT_ROWS_AFTER
+----------------
+               5
+
+SQL> SELECT old_grade, new_grade, actor FROM grade_audit;
+
+ OLD_GRADE  NEW_GRADE ACTOR
+---------- ---------- ----------------------------------------------------------------------------------------------------
+        96         98 reg02
+                 88.6 lec06
+      88.6       88.5 lec06
+        98         99 reg02
+        56         57 SYS
+
+SQL> ROLLBACK;
+
+Rollback complete.
+
+SQL> SELECT COUNT(*) AS audit_rows_after_rollback FROM grade_audit;
+
+AUDIT_ROWS_AFTER_ROLLBACK
+-------------------------
+                        4
+
+SQL> 
+SQL> PROMPT ---- checks finished
+---- checks finished
+SQL> PROMPT ===== end of checks =====
+===== end of checks =====
+SQL> SPOOL OFF

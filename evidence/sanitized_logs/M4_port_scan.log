@@ -1,0 +1,15 @@
+===== T13: port scan of this machine (2026-12-24 17:14) =====
+Ports scanned: 21, 22, 23, 25, 53, 80, 110, 135, 139, 143, 443, 445, 1433, 1521, 1522, 3000, 3306, 3389, 5173, 5432, 5500, 5900, 8000, 8080, 8443, 9200
+Open on loopback                : 135, 445, 1521, 5173, 5432, 8080
+Open on LAN address of this PC  : 135, 139, 445, 1521, 5432
+
+Listening sockets of the project services (address they are bound to):
+  port 1521  ALL interfaces   tnslsnr
+  port 5173  loopback only    node
+  port 8080  loopback only    java
+
+Backend 8080 / frontend 5173 reachable from the LAN address: NO (loopback only)
+Oracle listener 1521 reachable from the LAN address: YES (required service; it listens on all interfaces: limitation, see report)
+Windows operating-system ports open on the LAN address (outside the project scope): 135, 139, 445
+Backend (8080) running during the scan: YES
+T13 RESULT: PASS (the application tiers are not reachable from the network; the only project port open is the required Oracle listener 1521, whose all-interface binding is documented as a limitation)

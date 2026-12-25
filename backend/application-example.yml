@@ -1,0 +1,46 @@
+# No secrets here: every sensitive value comes from an environment variable (see ../../../.env.example).
+spring:
+  application:
+    name: ars-backend
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:oracle:thin:@//localhost:1521/FREEPDB1}
+    username: ${APP_USER_NAME:APP_USER}
+    password: ${APP_USER_PASSWORD}            # required - the application will not start without it
+    driver-class-name: oracle.jdbc.OracleDriver
+    hikari:
+      maximum-pool-size: 10
+      connection-timeout: 5000
+      # tables live in ARS_OWNER; APP_USER only resolves their names (privileges are still checked as APP_USER)
+      connection-init-sql: ALTER SESSION SET CURRENT_SCHEMA = ARS_OWNER
+  jackson:
+    default-property-inclusion: always
+
+server:
+  port: 8080
+  address: 127.0.0.1                          # local machine only (SR13)
+  servlet:
+    session:
+      timeout: 30m
+      cookie:
+        http-only: true
+        same-site: lax
+        secure: ${SESSION_COOKIE_SECURE:false}   # set true when served over HTTPS/TLS
+  error:
+    include-message: never
+    include-stacktrace: never
+    include-binding-errors: never
+    include-exception: false
+    whitelabel:
+      enabled: false
+
+app:
+  cors:
+    allowed-origin: ${APP_CORS_ORIGIN:http://localhost:5173}   # the React front end only
+  security:
+    max-failed-logins: ${APP_MAX_FAILED_LOGINS:5}
+    lockout-minutes: ${APP_LOCKOUT_MINUTES:15}
+
+logging:
+  level:
+    root: INFO
+    jo.edu.aabu.ars: INFO

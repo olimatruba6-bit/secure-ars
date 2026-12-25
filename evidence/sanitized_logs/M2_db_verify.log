@@ -1,0 +1,51 @@
+SQL> SELECT 'STUDENTS' AS entity, COUNT(*) AS n FROM students
+  2  UNION ALL SELECT 'LECTURERS', COUNT(*) FROM lecturers
+  3  UNION ALL SELECT 'COURSES', COUNT(*) FROM courses
+  4  UNION ALL SELECT 'SECTIONS', COUNT(*) FROM course_offerings
+  5  UNION ALL SELECT 'ENROLMENTS', COUNT(*) FROM enrollments
+  6  UNION ALL SELECT 'ACCOUNTS', COUNT(*) FROM app_users;
+
+ENTITY              N                                                           
+---------- ----------                                                           
+STUDENTS          200                                                           
+LECTURERS          15                                                           
+COURSES            40                                                           
+SECTIONS           40                                                           
+ENROLMENTS        400                                                           
+ACCOUNTS          218                                                           
+
+6 rows selected.
+
+SQL> SELECT table_name FROM dba_tables WHERE owner = 'ARS_OWNER' ORDER BY 1;
+
+TABLE_NAME                                                                      
+--------------------------------------------------------------------------------
+APP_USERS                                                                       
+COURSES                                                                         
+COURSE_OFFERINGS                                                                
+ENROLLMENTS                                                                     
+GRADE_AUDIT                                                                     
+GRADE_CHANGE_REQUESTS                                                           
+LECTURERS                                                                       
+SECURITY_EVENTS                                                                 
+STUDENTS                                                                        
+
+9 rows selected.
+
+SQL> SELECT object_name, object_type, status FROM dba_objects WHERE owner = 'ARS_OWNER' AND object_type IN ('PACKAGE','PACKAGE BODY','TRIGGER');
+
+OBJECT_NAME                                                                     
+--------------------------------------------------------------------------------
+OBJECT_TYPE             STATUS                                                  
+----------------------- -------                                                 
+ARS_AUDIT_CTX                                                                   
+PACKAGE                 VALID                                                   
+                                                                                
+ARS_AUDIT_CTX                                                                   
+PACKAGE BODY            VALID                                                   
+                                                                                
+TRG_ENROLLMENTS_GRADE_AUDIT                                                     
+TRIGGER                 VALID                                                   
+                                                                                
+
+SQL> SPOOL OFF

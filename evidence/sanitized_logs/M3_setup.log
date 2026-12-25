@@ -1,0 +1,783 @@
+SQL> PROMPT ===== M3 database layer =====
+===== M3 database layer =====
+SQL> SELECT SYS_CONTEXT('USERENV','CON_NAME') AS container, TO_CHAR(SYSDATE,'YYYY-MM-DD HH24:MI') AS run_time FROM dual;
+
+CONTAINER
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+RUN_TIME
+----------------
+FREEPDB1
+2026-12-17 15:22
+
+
+SQL> @db/security/api_packages.sql
+SQL> -- =====================================================================
+SQL> -- api_packages.sql  (M3)	-  approved views + the ARS_API interface
+SQL> -- Run as SYS inside the PDB (run_m3.sql does it). Every object is created in ARS_OWNER.
+SQL> -- =====================================================================
+SQL> WHENEVER SQLERROR EXIT FAILURE ROLLBACK
+SQL> SET DEFINE OFF
+SQL> 
+SQL> -- ---------------------------------------------------------------------
+SQL> -- 1. Approved read-only views (APP_USER reads ONLY these, never the base tables).
+SQL> --    Row-level rules are added by VPD (vpd.sql) on the base tables underneath.
+SQL> -- ---------------------------------------------------------------------
+SQL> CREATE OR REPLACE VIEW ars_owner.v_students AS
+  2    SELECT student_id, full_name, national_id, dob, phone FROM ars_owner.students;
+
+View created.
+
+SQL> CREATE OR REPLACE VIEW ars_owner.v_lecturers AS
+  2    SELECT lecturer_id, full_name, department FROM ars_owner.lecturers;
+
+View created.
+
+SQL> CREATE OR REPLACE VIEW ars_owner.v_courses AS
+  2    SELECT course_id, code, title, credit_hours FROM ars_owner.courses;
+
+View created.
+
+SQL> CREATE OR REPLACE VIEW ars_owner.v_course_offerings AS
+  2    SELECT offering_id, course_id, lecturer_id, term, section_no, status FROM ars_owner.course_offerings;
+
+View created.
+
+SQL> CREATE OR REPLACE VIEW ars_owner.v_enrollments AS
+  2    SELECT enrollment_id, student_id, offering_id, grade FROM ars_owner.enrollments;
+
+View created.
+
+SQL> CREATE OR REPLACE VIEW ars_owner.v_grade_change_requests AS
+  2    SELECT request_id, enrollment_id, proposed_grade, reason, requested_by, reviewed_by, status, requested_at, reviewed_at
+  3  	 FROM ars_owner.grade_change_requests;
+
+View created.
+
+SQL> -- no password_hash here; visible to registrars only
+SQL> CREATE OR REPLACE VIEW ars_owner.v_app_users AS
+  2    SELECT user_id, username, app_role, active, failed_attempts, locked_until, student_id, lecturer_id
+  3  	 FROM ars_owner.app_users
+  4  	WHERE SYS_CONTEXT('ARS_CTX', 'ROLE') = 'REGISTRAR';
+
+View created.
+
+SQL> CREATE OR REPLACE VIEW ars_owner.v_security_events AS
+  2    SELECT event_id, actor, event_type, outcome, event_time, source_ip, details FROM ars_owner.security_events;
+
+View created.
+
+SQL> CREATE OR REPLACE VIEW ars_owner.v_grade_audit AS
+  2    SELECT event_id, enrollment_id, old_grade, new_grade, actor, event_time, reason FROM ars_owner.grade_audit;
+
+View created.
+
+SQL> 
+SQL> -- ---------------------------------------------------------------------
+SQL> -- 2. ARS_SEC: sets the session identity (Application Context ARS_CTX).
+SQL> --    The backend passes ONLY a user id; role and student/lecturer ids are read from APP_USERS here,
+SQL> --    so the role is never taken from the client or the request.
+SQL> --    TRUST LIMIT: a compromised backend could still ask for any user id (see report).
+SQL> -- ---------------------------------------------------------------------
+SQL> CREATE OR REPLACE PACKAGE ars_owner.ars_sec AS
+  2    PROCEDURE set_identity (p_user_id IN NUMBER);
+  3    PROCEDURE clear_identity;
+  4  END ars_sec;
+  5  /
+
+Package created.
+
+SQL> CREATE OR REPLACE PACKAGE BODY ars_owner.ars_sec AS
+  2    PROCEDURE set_identity (p_user_id IN NUMBER) IS
+  3  	 v_name   VARCHAR2(50);
+  4  	 v_role   VARCHAR2(20);
+  5  	 v_stu	  NUMBER;
+  6  	 v_lec	  NUMBER;
+  7    BEGIN
+  8  	 DBMS_SESSION.CLEAR_ALL_CONTEXT('ARS_CTX');
+  9  	 SELECT username, app_role, student_id, lecturer_id
+ 10  	   INTO v_name, v_role, v_stu, v_lec
+ 11  	   FROM ars_owner.app_users
+ 12  	  WHERE user_id = p_user_id AND active = 1;
+ 13  	 DBMS_SESSION.SET_CONTEXT('ARS_CTX', 'USER_ID',     TO_CHAR(p_user_id));
+ 14  	 DBMS_SESSION.SET_CONTEXT('ARS_CTX', 'USERNAME',    v_name);
+ 15  	 DBMS_SESSION.SET_CONTEXT('ARS_CTX', 'ROLE',	    v_role);
+ 16  	 DBMS_SESSION.SET_CONTEXT('ARS_CTX', 'STUDENT_ID',  TO_CHAR(v_stu));
+ 17  	 DBMS_SESSION.SET_CONTEXT('ARS_CTX', 'LECTURER_ID', TO_CHAR(v_lec));
+ 18  	 DBMS_SESSION.SET_IDENTIFIER(SUBSTR(v_name, 1, 64));   -- CLIENT_IDENTIFIER for Unified Auditing / FGA
+ 19    EXCEPTION
+ 20  	 WHEN NO_DATA_FOUND THEN	      -- unknown or disabled user: no identity at all
+ 21  	   DBMS_SESSION.CLEAR_IDENTIFIER;
+ 22    END set_identity;
+ 23  
+ 24    PROCEDURE clear_identity IS
+ 25    BEGIN
+ 26  	 DBMS_SESSION.CLEAR_ALL_CONTEXT('ARS_CTX');
+ 27  	 DBMS_SESSION.CLEAR_IDENTIFIER;
+ 28    END clear_identity;
+ 29  END ars_sec;
+ 30  /
+
+Package body created.
+
+SQL> 
+SQL> CREATE OR REPLACE CONTEXT ars_ctx USING ars_owner.ars_sec;
+
+Context created.
+
+SQL> 
+SQL> -- ---------------------------------------------------------------------
+SQL> -- 3. ARS_AUDIT_CTX (replaces the M2 version): carries the reason for the grade-change trigger.
+SQL> --    The CLIENT_IDENTIFIER is now managed by ARS_SEC and is no longer touched here.
+SQL> -- ---------------------------------------------------------------------
+SQL> CREATE OR REPLACE PACKAGE ars_owner.ars_audit_ctx AS
+  2    PROCEDURE set_context (p_actor IN VARCHAR2, p_reason IN VARCHAR2);
+  3    PROCEDURE clear_context;
+  4    FUNCTION  actor	RETURN VARCHAR2;
+  5    FUNCTION  reason RETURN VARCHAR2;
+  6  END ars_audit_ctx;
+  7  /
+
+Package created.
+
+SQL> CREATE OR REPLACE PACKAGE BODY ars_owner.ars_audit_ctx AS
+  2    g_actor	VARCHAR2(100);
+  3    g_reason VARCHAR2(400);
+  4    PROCEDURE set_context (p_actor IN VARCHAR2, p_reason IN VARCHAR2) IS
+  5    BEGIN g_actor := SUBSTR(p_actor, 1, 64); g_reason := SUBSTR(p_reason, 1, 400); END;
+  6    PROCEDURE clear_context IS BEGIN g_actor := NULL; g_reason := NULL; END;
+  7    FUNCTION actor  RETURN VARCHAR2 IS BEGIN RETURN g_actor;  END;
+  8    FUNCTION reason RETURN VARCHAR2 IS BEGIN RETURN g_reason; END;
+  9  END ars_audit_ctx;
+ 10  /
+
+Package body created.
+
+SQL> 
+SQL> -- ---------------------------------------------------------------------
+SQL> -- 4. ARS_API: the ONLY way APP_USER changes data. Each write checks the role from ARS_CTX.
+SQL> --    Error -20010 = not authorised, -20011..-20019 = not allowed in the current state.
+SQL> -- ---------------------------------------------------------------------
+SQL> CREATE OR REPLACE PACKAGE ars_owner.ars_api AS
+  2    -- before login (no identity yet)
+  3    FUNCTION  get_login (p_username IN VARCHAR2) RETURN SYS_REFCURSOR;
+  4    PROCEDURE reset_failures (p_user_id IN NUMBER);
+  5    PROCEDURE save_failure (p_user_id IN NUMBER, p_attempts IN NUMBER, p_locked_until IN TIMESTAMP);
+  6    FUNCTION  is_active (p_user_id IN NUMBER) RETURN NUMBER;
+  7    PROCEDURE log_event (p_actor IN VARCHAR2, p_type IN VARCHAR2, p_outcome IN VARCHAR2, p_ip IN VARCHAR2, p_details IN VARCHAR2);
+  8    -- registrar
+  9    FUNCTION  set_user_active (p_user_id IN NUMBER, p_active IN NUMBER) RETURN NUMBER;
+ 10    FUNCTION  create_student (p_name IN VARCHAR2, p_nid IN VARCHAR2, p_dob IN DATE, p_phone IN VARCHAR2) RETURN NUMBER;
+ 11    FUNCTION  update_student (p_id IN NUMBER, p_name IN VARCHAR2, p_nid IN VARCHAR2, p_dob IN DATE, p_phone IN VARCHAR2) RETURN NUMBER;
+ 12    FUNCTION  create_course (p_code IN VARCHAR2, p_title IN VARCHAR2, p_credits IN NUMBER) RETURN NUMBER;
+ 13    FUNCTION  update_course (p_id IN NUMBER, p_code IN VARCHAR2, p_title IN VARCHAR2, p_credits IN NUMBER) RETURN NUMBER;
+ 14    FUNCTION  create_offering (p_course IN NUMBER, p_lecturer IN NUMBER, p_term IN VARCHAR2, p_section IN NUMBER) RETURN NUMBER;
+ 15    FUNCTION  update_open_offering (p_id IN NUMBER, p_course IN NUMBER, p_lecturer IN NUMBER, p_term IN VARCHAR2, p_section IN NUMBER) RETURN NUMBER;
+ 16    FUNCTION  enroll_if_open (p_student IN NUMBER, p_offering IN NUMBER) RETURN NUMBER;
+ 17    FUNCTION  create_grade_change (p_enrollment IN NUMBER, p_proposed IN NUMBER, p_reason IN VARCHAR2) RETURN NUMBER;
+ 18    FUNCTION  mark_reviewed (p_request IN NUMBER, p_status IN VARCHAR2) RETURN NUMBER;
+ 19    FUNCTION  apply_approved_grade (p_enrollment IN NUMBER, p_grade IN NUMBER, p_reason IN VARCHAR2) RETURN NUMBER;
+ 20    -- lecturer
+ 21    FUNCTION  set_grade_lecturer (p_enrollment IN NUMBER, p_offering IN NUMBER, p_grade IN NUMBER) RETURN NUMBER;
+ 22    -- lecturer (OPEN -> SUBMITTED) or registrar (SUBMITTED -> PUBLISHED)
+ 23    FUNCTION  change_status (p_offering IN NUMBER, p_from IN VARCHAR2, p_to IN VARCHAR2) RETURN NUMBER;
+ 24  END ars_api;
+ 25  /
+
+Package created.
+
+SQL> CREATE OR REPLACE PACKAGE BODY ars_owner.ars_api AS
+  2    FUNCTION ctx_role RETURN VARCHAR2 IS BEGIN RETURN SYS_CONTEXT('ARS_CTX', 'ROLE'); END;
+  3    FUNCTION ctx_user RETURN NUMBER	 IS BEGIN RETURN TO_NUMBER(SYS_CONTEXT('ARS_CTX', 'USER_ID')); END;
+  4    FUNCTION ctx_lecturer RETURN NUMBER IS BEGIN RETURN TO_NUMBER(SYS_CONTEXT('ARS_CTX', 'LECTURER_ID')); END;
+  5    PROCEDURE require_role (p_role IN VARCHAR2) IS
+  6    BEGIN
+  7  	 IF ctx_role IS NULL OR ctx_role <> p_role THEN
+  8  	   RAISE_APPLICATION_ERROR(-20010, 'Not authorised');
+  9  	 END IF;
+ 10    END;
+ 11  
+ 12    -- ---- before login --------------------------------------------------
+ 13    FUNCTION get_login (p_username IN VARCHAR2) RETURN SYS_REFCURSOR IS
+ 14  	 c SYS_REFCURSOR;
+ 15    BEGIN
+ 16  	 OPEN c FOR
+ 17  	   SELECT user_id, username, password_hash, app_role, active, failed_attempts, locked_until, student_id, lecturer_id
+ 18  	     FROM ars_owner.app_users WHERE username = p_username;
+ 19  	 RETURN c;
+ 20    END;
+ 21  
+ 22    PROCEDURE reset_failures (p_user_id IN NUMBER) IS
+ 23    BEGIN
+ 24  	 UPDATE ars_owner.app_users SET failed_attempts = 0, locked_until = NULL WHERE user_id = p_user_id;
+ 25    END;
+ 26  
+ 27    PROCEDURE save_failure (p_user_id IN NUMBER, p_attempts IN NUMBER, p_locked_until IN TIMESTAMP) IS
+ 28    BEGIN
+ 29  	 UPDATE ars_owner.app_users SET failed_attempts = p_attempts, locked_until = p_locked_until WHERE user_id = p_user_id;
+ 30    END;
+ 31  
+ 32    FUNCTION is_active (p_user_id IN NUMBER) RETURN NUMBER IS
+ 33  	 n NUMBER;
+ 34    BEGIN
+ 35  	 SELECT COUNT(*) INTO n FROM ars_owner.app_users WHERE user_id = p_user_id AND active = 1;
+ 36  	 RETURN n;
+ 37    END;
+ 38  
+ 39    PROCEDURE log_event (p_actor IN VARCHAR2, p_type IN VARCHAR2, p_outcome IN VARCHAR2, p_ip IN VARCHAR2, p_details IN VARCHAR2) IS
+ 40    BEGIN
+ 41  	 INSERT INTO ars_owner.security_events (actor, event_type, outcome, source_ip, details)
+ 42  	 VALUES (SUBSTR(p_actor, 1, 100), p_type, p_outcome, SUBSTR(p_ip, 1, 45), SUBSTR(p_details, 1, 200));
+ 43    END;
+ 44  
+ 45    -- ---- registrar -----------------------------------------------------
+ 46    FUNCTION set_user_active (p_user_id IN NUMBER, p_active IN NUMBER) RETURN NUMBER IS
+ 47    BEGIN
+ 48  	 require_role('REGISTRAR');
+ 49  	 UPDATE ars_owner.app_users SET active = p_active, failed_attempts = 0, locked_until = NULL WHERE user_id = p_user_id;
+ 50  	 RETURN SQL%ROWCOUNT;
+ 51    END;
+ 52  
+ 53    FUNCTION create_student (p_name IN VARCHAR2, p_nid IN VARCHAR2, p_dob IN DATE, p_phone IN VARCHAR2) RETURN NUMBER IS
+ 54    BEGIN
+ 55  	 require_role('REGISTRAR');
+ 56  	 INSERT INTO ars_owner.students (full_name, national_id, dob, phone) VALUES (p_name, p_nid, p_dob, p_phone);
+ 57  	 RETURN SQL%ROWCOUNT;
+ 58    END;
+ 59  
+ 60    FUNCTION update_student (p_id IN NUMBER, p_name IN VARCHAR2, p_nid IN VARCHAR2, p_dob IN DATE, p_phone IN VARCHAR2) RETURN NUMBER IS
+ 61    BEGIN
+ 62  	 require_role('REGISTRAR');
+ 63  	 UPDATE ars_owner.students SET full_name = p_name, national_id = p_nid, dob = p_dob, phone = p_phone WHERE student_id = p_id;
+ 64  	 RETURN SQL%ROWCOUNT;
+ 65    END;
+ 66  
+ 67    FUNCTION create_course (p_code IN VARCHAR2, p_title IN VARCHAR2, p_credits IN NUMBER) RETURN NUMBER IS
+ 68    BEGIN
+ 69  	 require_role('REGISTRAR');
+ 70  	 INSERT INTO ars_owner.courses (code, title, credit_hours) VALUES (UPPER(TRIM(p_code)), TRIM(p_title), p_credits);
+ 71  	 RETURN SQL%ROWCOUNT;
+ 72    END;
+ 73  
+ 74    FUNCTION update_course (p_id IN NUMBER, p_code IN VARCHAR2, p_title IN VARCHAR2, p_credits IN NUMBER) RETURN NUMBER IS
+ 75    BEGIN
+ 76  	 require_role('REGISTRAR');
+ 77  	 UPDATE ars_owner.courses SET code = UPPER(TRIM(p_code)), title = TRIM(p_title), credit_hours = p_credits WHERE course_id = p_id;
+ 78  	 RETURN SQL%ROWCOUNT;
+ 79    END;
+ 80  
+ 81    FUNCTION create_offering (p_course IN NUMBER, p_lecturer IN NUMBER, p_term IN VARCHAR2, p_section IN NUMBER) RETURN NUMBER IS
+ 82    BEGIN
+ 83  	 require_role('REGISTRAR');
+ 84  	 INSERT INTO ars_owner.course_offerings (course_id, lecturer_id, term, section_no) VALUES (p_course, p_lecturer, p_term, p_section);
+ 85  	 RETURN SQL%ROWCOUNT;
+ 86    END;
+ 87  
+ 88    FUNCTION update_open_offering (p_id IN NUMBER, p_course IN NUMBER, p_lecturer IN NUMBER, p_term IN VARCHAR2, p_section IN NUMBER) RETURN NUMBER IS
+ 89    BEGIN
+ 90  	 require_role('REGISTRAR');
+ 91  	 UPDATE ars_owner.course_offerings
+ 92  	    SET course_id = p_course, lecturer_id = p_lecturer, term = p_term, section_no = p_section
+ 93  	  WHERE offering_id = p_id AND status = 'OPEN';
+ 94  	 RETURN SQL%ROWCOUNT;
+ 95    END;
+ 96  
+ 97    FUNCTION enroll_if_open (p_student IN NUMBER, p_offering IN NUMBER) RETURN NUMBER IS
+ 98    BEGIN
+ 99  	 require_role('REGISTRAR');
+100  	 INSERT INTO ars_owner.enrollments (student_id, offering_id)
+101  	   SELECT p_student, offering_id FROM ars_owner.course_offerings WHERE offering_id = p_offering AND status = 'OPEN';
+102  	 RETURN SQL%ROWCOUNT;
+103    END;
+104  
+105    FUNCTION create_grade_change (p_enrollment IN NUMBER, p_proposed IN NUMBER, p_reason IN VARCHAR2) RETURN NUMBER IS
+106  	 v_status VARCHAR2(12);
+107  	 v_user   NUMBER;
+108    BEGIN
+109  	 require_role('REGISTRAR');
+110  	 v_user := ctx_user;
+111  	 BEGIN
+112  	   SELECT o.status INTO v_status
+113  	     FROM ars_owner.enrollments e JOIN ars_owner.course_offerings o ON o.offering_id = e.offering_id
+114  	    WHERE e.enrollment_id = p_enrollment;
+115  	 EXCEPTION WHEN NO_DATA_FOUND THEN
+116  	   RAISE_APPLICATION_ERROR(-20011, 'Enrollment not found');
+117  	 END;
+118  	 IF v_status = 'OPEN' THEN
+119  	   RAISE_APPLICATION_ERROR(-20012, 'Section is still OPEN');
+120  	 END IF;
+121  	 INSERT INTO ars_owner.grade_change_requests (enrollment_id, proposed_grade, reason, requested_by)
+122  	 VALUES (p_enrollment, p_proposed, TRIM(p_reason), v_user);
+123  	 RETURN SQL%ROWCOUNT;
+124    END;
+125  
+126    FUNCTION mark_reviewed (p_request IN NUMBER, p_status IN VARCHAR2) RETURN NUMBER IS
+127  	 v_user NUMBER;
+128    BEGIN
+129  	 require_role('REGISTRAR');
+130  	 v_user := ctx_user;
+131  	 UPDATE ars_owner.grade_change_requests
+132  	    SET status = p_status, reviewed_by = v_user, reviewed_at = SYSTIMESTAMP
+133  	  WHERE request_id = p_request AND status = 'PENDING' AND requested_by <> v_user;   -- four-eyes rule
+134  	 RETURN SQL%ROWCOUNT;
+135    END;
+136  
+137    FUNCTION apply_approved_grade (p_enrollment IN NUMBER, p_grade IN NUMBER, p_reason IN VARCHAR2) RETURN NUMBER IS
+138  	 n NUMBER;
+139    BEGIN
+140  	 require_role('REGISTRAR');
+141  	 ars_audit_ctx.set_context(SYS_CONTEXT('ARS_CTX', 'USERNAME'), p_reason);
+142  	 BEGIN
+143  	   UPDATE ars_owner.enrollments SET grade = p_grade WHERE enrollment_id = p_enrollment;
+144  	   n := SQL%ROWCOUNT;
+145  	 EXCEPTION WHEN OTHERS THEN
+146  	   ars_audit_ctx.clear_context;
+147  	   RAISE;
+148  	 END;
+149  	 ars_audit_ctx.clear_context;
+150  	 RETURN n;
+151    END;
+152  
+153    -- ---- lecturer ------------------------------------------------------
+154    FUNCTION set_grade_lecturer (p_enrollment IN NUMBER, p_offering IN NUMBER, p_grade IN NUMBER) RETURN NUMBER IS
+155  	 v_owner  NUMBER;
+156  	 v_status VARCHAR2(12);
+157  	 n	  NUMBER;
+158    BEGIN
+159  	 require_role('LECTURER');
+160  	 BEGIN
+161  	   SELECT lecturer_id, status INTO v_owner, v_status FROM ars_owner.course_offerings WHERE offering_id = p_offering;
+162  	 EXCEPTION WHEN NO_DATA_FOUND THEN
+163  	   RAISE_APPLICATION_ERROR(-20010, 'Not authorised');
+164  	 END;
+165  	 IF v_owner <> ctx_lecturer THEN
+166  	   RAISE_APPLICATION_ERROR(-20010, 'Not authorised');	       -- not this lecturer's section
+167  	 END IF;
+168  	 IF v_status <> 'OPEN' THEN
+169  	   RAISE_APPLICATION_ERROR(-20013, 'Grade entry is closed');
+170  	 END IF;
+171  	 ars_audit_ctx.set_context(SYS_CONTEXT('ARS_CTX', 'USERNAME'), 'Grade entry by lecturer, offering ' || p_offering);
+172  	 BEGIN
+173  	   UPDATE ars_owner.enrollments SET grade = p_grade WHERE enrollment_id = p_enrollment AND offering_id = p_offering;
+174  	   n := SQL%ROWCOUNT;
+175  	 EXCEPTION WHEN OTHERS THEN
+176  	   ars_audit_ctx.clear_context;
+177  	   RAISE;
+178  	 END;
+179  	 ars_audit_ctx.clear_context;
+180  	 RETURN n;
+181    END;
+182  
+183    FUNCTION change_status (p_offering IN NUMBER, p_from IN VARCHAR2, p_to IN VARCHAR2) RETURN NUMBER IS
+184  	 v_owner NUMBER;
+185  	 n	 NUMBER;
+186    BEGIN
+187  	 IF p_from = 'OPEN' AND p_to = 'SUBMITTED' THEN
+188  	   require_role('LECTURER');
+189  	   BEGIN
+190  	     SELECT lecturer_id INTO v_owner FROM ars_owner.course_offerings WHERE offering_id = p_offering;
+191  	   EXCEPTION WHEN NO_DATA_FOUND THEN
+192  	     RAISE_APPLICATION_ERROR(-20010, 'Not authorised');
+193  	   END;
+194  	   IF v_owner <> ctx_lecturer THEN
+195  	     RAISE_APPLICATION_ERROR(-20010, 'Not authorised');
+196  	   END IF;
+197  	   SELECT COUNT(*) INTO n FROM ars_owner.enrollments WHERE offering_id = p_offering AND grade IS NULL;
+198  	   IF n > 0 THEN
+199  	     RAISE_APPLICATION_ERROR(-20015, 'Every enrolled student must have a grade');
+200  	   END IF;
+201  	 ELSIF p_from = 'SUBMITTED' AND p_to = 'PUBLISHED' THEN
+202  	   require_role('REGISTRAR');
+203  	 ELSE
+204  	   RAISE_APPLICATION_ERROR(-20014, 'Invalid status change');
+205  	 END IF;
+206  	 UPDATE ars_owner.course_offerings SET status = p_to WHERE offering_id = p_offering AND status = p_from;
+207  	 RETURN SQL%ROWCOUNT;
+208    END;
+209  END ars_api;
+210  /
+
+Package body created.
+
+SQL> SHOW ERRORS PACKAGE BODY ars_owner.ars_api
+No errors.
+SQL> PROMPT api_packages.sql done.
+api_packages.sql done.
+SQL> @db/security/vpd.sql
+SQL> -- =====================================================================
+SQL> -- vpd.sql  (M3)  -  Virtual Private Database policies (SR04)
+SQL> -- Run as SYS inside the PDB. Policies apply to SELECT on the base tables, so they also apply
+SQL> -- to the approved views and to the queries inside ARS_API (the session user stays APP_USER).
+SQL> -- Default is DENY: with no identity in ARS_CTX, every policy returns "1 = 2" (no rows).
+SQL> -- Exempt: ARS_OWNER (maintenance, seed) and SYS.
+SQL> -- TRUST LIMIT: ARS_CTX is set by the application through ARS_SEC. It is not independent proof of
+SQL> -- identity to the database; VPD narrows the damage of a bug or an IDOR, it does not stop a fully
+SQL> -- compromised backend. Documented in the report.
+SQL> -- =====================================================================
+SQL> WHENEVER SQLERROR EXIT FAILURE ROLLBACK
+SQL> SET DEFINE OFF
+SQL> 
+SQL> CREATE OR REPLACE PACKAGE ars_owner.ars_vpd AS
+  2    FUNCTION enrollments_pred (p_schema IN VARCHAR2, p_object IN VARCHAR2) RETURN VARCHAR2;
+  3    FUNCTION students_pred	 (p_schema IN VARCHAR2, p_object IN VARCHAR2) RETURN VARCHAR2;
+  4    FUNCTION registrar_pred	 (p_schema IN VARCHAR2, p_object IN VARCHAR2) RETURN VARCHAR2;
+  5    FUNCTION auditor_pred	 (p_schema IN VARCHAR2, p_object IN VARCHAR2) RETURN VARCHAR2;
+  6  END ars_vpd;
+  7  /
+
+Package created.
+
+SQL> CREATE OR REPLACE PACKAGE BODY ars_owner.ars_vpd AS
+  2    FUNCTION is_owner RETURN BOOLEAN IS
+  3    BEGIN RETURN SYS_CONTEXT('USERENV', 'SESSION_USER') = 'ARS_OWNER'; END;
+  4  
+  5    FUNCTION enrollments_pred (p_schema IN VARCHAR2, p_object IN VARCHAR2) RETURN VARCHAR2 IS
+  6  	 v_role VARCHAR2(20) := SYS_CONTEXT('ARS_CTX', 'ROLE');
+  7    BEGIN
+  8  	 IF is_owner THEN RETURN NULL; END IF;
+  9  	 IF v_role = 'STUDENT' THEN
+ 10  	   RETURN 'student_id = TO_NUMBER(SYS_CONTEXT(''ARS_CTX'', ''STUDENT_ID''))';
+ 11  	 ELSIF v_role = 'LECTURER' THEN
+ 12  	   RETURN 'offering_id IN (SELECT offering_id FROM ars_owner.course_offerings '
+ 13  	       || 'WHERE lecturer_id = TO_NUMBER(SYS_CONTEXT(''ARS_CTX'', ''LECTURER_ID'')))';
+ 14  	 ELSIF v_role = 'REGISTRAR' THEN
+ 15  	   RETURN NULL;
+ 16  	 END IF;
+ 17  	 RETURN '1 = 2';
+ 18    END;
+ 19  
+ 20    FUNCTION students_pred (p_schema IN VARCHAR2, p_object IN VARCHAR2) RETURN VARCHAR2 IS
+ 21  	 v_role VARCHAR2(20) := SYS_CONTEXT('ARS_CTX', 'ROLE');
+ 22    BEGIN
+ 23  	 IF is_owner THEN RETURN NULL; END IF;
+ 24  	 IF v_role = 'STUDENT' THEN
+ 25  	   RETURN 'student_id = TO_NUMBER(SYS_CONTEXT(''ARS_CTX'', ''STUDENT_ID''))';
+ 26  	 ELSIF v_role = 'LECTURER' THEN      -- only students enrolled in the lecturer's own sections (enrollments VPD applies inside)
+ 27  	   RETURN 'student_id IN (SELECT student_id FROM ars_owner.enrollments)';
+ 28  	 ELSIF v_role = 'REGISTRAR' THEN
+ 29  	   RETURN NULL;
+ 30  	 END IF;
+ 31  	 RETURN '1 = 2';
+ 32    END;
+ 33  
+ 34    FUNCTION registrar_pred (p_schema IN VARCHAR2, p_object IN VARCHAR2) RETURN VARCHAR2 IS
+ 35    BEGIN
+ 36  	 IF is_owner OR SYS_CONTEXT('ARS_CTX', 'ROLE') = 'REGISTRAR' THEN RETURN NULL; END IF;
+ 37  	 RETURN '1 = 2';
+ 38    END;
+ 39  
+ 40    FUNCTION auditor_pred (p_schema IN VARCHAR2, p_object IN VARCHAR2) RETURN VARCHAR2 IS
+ 41    BEGIN
+ 42  	 IF is_owner OR SYS_CONTEXT('ARS_CTX', 'ROLE') = 'AUDITOR' THEN RETURN NULL; END IF;
+ 43  	 RETURN '1 = 2';
+ 44    END;
+ 45  END ars_vpd;
+ 46  /
+
+Package body created.
+
+SQL> SHOW ERRORS
+No errors.
+SQL> 
+SQL> BEGIN
+  2    FOR p IN (SELECT object_name, policy_name FROM dba_policies
+  3  		  WHERE object_owner = 'ARS_OWNER' AND policy_name LIKE 'ARS_VPD%') LOOP
+  4  	 DBMS_RLS.DROP_POLICY('ARS_OWNER', p.object_name, p.policy_name);
+  5    END LOOP;
+  6  
+  7    DBMS_RLS.ADD_POLICY(object_schema => 'ARS_OWNER', object_name => 'ENROLLMENTS', policy_name => 'ARS_VPD_ENROLLMENTS',
+  8  	 function_schema => 'ARS_OWNER', policy_function => 'ARS_VPD.ENROLLMENTS_PRED', statement_types => 'SELECT', update_check => FALSE, enable => TRUE);
+  9    DBMS_RLS.ADD_POLICY(object_schema => 'ARS_OWNER', object_name => 'STUDENTS', policy_name => 'ARS_VPD_STUDENTS',
+ 10  	 function_schema => 'ARS_OWNER', policy_function => 'ARS_VPD.STUDENTS_PRED', statement_types => 'SELECT', update_check => FALSE, enable => TRUE);
+ 11    DBMS_RLS.ADD_POLICY(object_schema => 'ARS_OWNER', object_name => 'GRADE_CHANGE_REQUESTS', policy_name => 'ARS_VPD_GCR',
+ 12  	 function_schema => 'ARS_OWNER', policy_function => 'ARS_VPD.REGISTRAR_PRED', statement_types => 'SELECT', update_check => FALSE, enable => TRUE);
+ 13    DBMS_RLS.ADD_POLICY(object_schema => 'ARS_OWNER', object_name => 'GRADE_AUDIT', policy_name => 'ARS_VPD_GRADE_AUDIT',
+ 14  	 function_schema => 'ARS_OWNER', policy_function => 'ARS_VPD.AUDITOR_PRED', statement_types => 'SELECT', update_check => FALSE, enable => TRUE);
+ 15    DBMS_RLS.ADD_POLICY(object_schema => 'ARS_OWNER', object_name => 'SECURITY_EVENTS', policy_name => 'ARS_VPD_SEC_EVENTS',
+ 16  	 function_schema => 'ARS_OWNER', policy_function => 'ARS_VPD.AUDITOR_PRED', statement_types => 'SELECT', update_check => FALSE, enable => TRUE);
+ 17  END;
+ 18  /
+
+PL/SQL procedure successfully completed.
+
+SQL> PROMPT vpd.sql done.
+vpd.sql done.
+SQL> @db/security/users_roles.sql
+SQL> -- =====================================================================
+SQL> -- users_roles.sql  (M3)  -  least privilege for APP_USER (SR03)
+SQL> -- Run as SYS inside the PDB, AFTER api_packages.sql and vpd.sql, and with the NEW backend deployed.
+SQL> -- Result: APP_USER has no privilege on any base table; it can only
+SQL> --   * SELECT the approved views, and * EXECUTE ARS_API and ARS_SEC.
+SQL> -- =====================================================================
+SQL> WHENEVER SQLERROR EXIT FAILURE ROLLBACK
+SQL> SET DEFINE OFF
+SQL> 
+SQL> -- 1. remove every table-level and column-level grant given in M2
+SQL> BEGIN
+  2    FOR g IN (SELECT DISTINCT table_name, privilege FROM dba_tab_privs
+  3  		  WHERE grantee = 'APP_USER' AND owner = 'ARS_OWNER') LOOP
+  4  	 EXECUTE IMMEDIATE 'REVOKE ' || g.privilege || ' ON ars_owner.' || g.table_name || ' FROM app_user';
+  5    END LOOP;
+  6    FOR g IN (SELECT DISTINCT table_name, privilege FROM dba_col_privs
+  7  		  WHERE grantee = 'APP_USER' AND owner = 'ARS_OWNER') LOOP
+  8  	 BEGIN
+  9  	   EXECUTE IMMEDIATE 'REVOKE ' || g.privilege || ' ON ars_owner.' || g.table_name || ' FROM app_user';
+ 10  	 EXCEPTION WHEN OTHERS THEN NULL;	 -- already removed together with the table-level grant
+ 11  	 END;
+ 12    END LOOP;
+ 13  END;
+ 14  /
+
+PL/SQL procedure successfully completed.
+
+SQL> 
+SQL> -- 2. grant only the approved interfaces
+SQL> GRANT SELECT ON ars_owner.v_students	       TO app_user;
+
+Grant succeeded.
+
+SQL> GRANT SELECT ON ars_owner.v_lecturers	       TO app_user;
+
+Grant succeeded.
+
+SQL> GRANT SELECT ON ars_owner.v_courses	       TO app_user;
+
+Grant succeeded.
+
+SQL> GRANT SELECT ON ars_owner.v_course_offerings      TO app_user;
+
+Grant succeeded.
+
+SQL> GRANT SELECT ON ars_owner.v_enrollments	       TO app_user;
+
+Grant succeeded.
+
+SQL> GRANT SELECT ON ars_owner.v_grade_change_requests TO app_user;
+
+Grant succeeded.
+
+SQL> GRANT SELECT ON ars_owner.v_app_users	       TO app_user;
+
+Grant succeeded.
+
+SQL> GRANT SELECT ON ars_owner.v_security_events       TO app_user;
+
+Grant succeeded.
+
+SQL> GRANT SELECT ON ars_owner.v_grade_audit	       TO app_user;
+
+Grant succeeded.
+
+SQL> GRANT EXECUTE ON ars_owner.ars_api TO app_user;
+
+Grant succeeded.
+
+SQL> GRANT EXECUTE ON ars_owner.ars_sec TO app_user;
+
+Grant succeeded.
+
+SQL> -- the VPD policy functions are evaluated while APP_USER runs a query
+SQL> GRANT EXECUTE ON ars_owner.ars_vpd TO app_user;
+
+Grant succeeded.
+
+SQL> 
+SQL> PROMPT users_roles.sql done.
+users_roles.sql done.
+SQL> @db/security/audit.sql
+SQL> -- =====================================================================
+SQL> -- audit.sql  (M3)  -  Unified Auditing policies and Fine-Grained Auditing (SR07)
+SQL> -- Run as SYS inside the PDB.
+SQL> -- =====================================================================
+SQL> WHENEVER SQLERROR CONTINUE
+SQL> SET DEFINE OFF
+SQL> 
+SQL> -- start clean (ignore errors on the first run)
+SQL> NOAUDIT POLICY ars_data_changes_pol;
+
+Noaudit succeeded.
+
+SQL> DROP AUDIT POLICY ars_data_changes_pol;
+
+Audit Policy dropped.
+
+SQL> NOAUDIT POLICY ars_logon_fail_pol;
+
+Noaudit succeeded.
+
+SQL> DROP AUDIT POLICY ars_logon_fail_pol;
+
+Audit Policy dropped.
+
+SQL> NOAUDIT POLICY ars_user_admin_pol;
+
+Noaudit succeeded.
+
+SQL> DROP AUDIT POLICY ars_user_admin_pol;
+
+Audit Policy dropped.
+
+SQL> WHENEVER SQLERROR EXIT FAILURE ROLLBACK
+SQL> 
+SQL> -- 1. changes to grades, and any attempt to tamper with the two append-only logs
+SQL> CREATE AUDIT POLICY ars_data_changes_pol
+  2    ACTIONS UPDATE ON ars_owner.enrollments,
+  3  	       UPDATE ON ars_owner.grade_audit,     DELETE ON ars_owner.grade_audit,
+  4  	       UPDATE ON ars_owner.security_events, DELETE ON ars_owner.security_events;
+
+Audit policy created.
+
+SQL> AUDIT POLICY ars_data_changes_pol;
+
+Audit succeeded.
+
+SQL> 
+SQL> -- 2. failed database logons
+SQL> CREATE AUDIT POLICY ars_logon_fail_pol ACTIONS LOGON;
+
+Audit policy created.
+
+SQL> AUDIT POLICY ars_logon_fail_pol WHENEVER NOT SUCCESSFUL;
+
+Audit succeeded.
+
+SQL> 
+SQL> -- 3. account and privilege administration
+SQL> CREATE AUDIT POLICY ars_user_admin_pol ACTIONS CREATE USER, ALTER USER, DROP USER, GRANT, REVOKE;
+
+Audit policy created.
+
+SQL> AUDIT POLICY ars_user_admin_pol;
+
+Audit succeeded.
+
+SQL> 
+SQL> -- 4. FGA: every read of the national ID column (the condition NULL means "always")
+SQL> BEGIN
+  2    BEGIN
+  3  	 DBMS_FGA.DROP_POLICY(object_schema => 'ARS_OWNER', object_name => 'STUDENTS', policy_name => 'ARS_FGA_NATIONAL_ID');
+  4    EXCEPTION WHEN OTHERS THEN NULL;
+  5    END;
+  6    DBMS_FGA.ADD_POLICY(object_schema => 'ARS_OWNER', object_name => 'STUDENTS', policy_name => 'ARS_FGA_NATIONAL_ID',
+  7  	 audit_column => 'NATIONAL_ID', statement_types => 'SELECT', enable => TRUE);
+  8  END;
+  9  /
+
+PL/SQL procedure successfully completed.
+
+SQL> PROMPT audit.sql done.
+audit.sql done.
+SQL> @db/security/m3_checks.sql
+SQL> -- =====================================================================
+SQL> -- m3_checks.sql  (M3)  -	evidence queries. Run as SYS inside the PDB.
+SQL> -- =====================================================================
+SQL> SET ECHO ON
+SQL> SET LINESIZE 200
+SQL> SET PAGESIZE 100
+SQL> COLUMN table_name FORMAT A30
+SQL> COLUMN privilege FORMAT A12
+SQL> COLUMN object_name FORMAT A30
+SQL> COLUMN policy_name FORMAT A28
+SQL> COLUMN pf_owner FORMAT A12
+SQL> COLUMN function FORMAT A24
+SQL> COLUMN policy_column FORMAT A14
+SQL> 
+SQL> PROMPT ---- SR03: APP_USER object privileges (expected: SELECT on v_* views, EXECUTE on ARS_API / ARS_SEC / ARS_VPD, NOTHING on base tables)
+---- SR03: APP_USER object privileges (expected: SELECT on v_* views, EXECUTE on ARS_API / ARS_SEC / ARS_VPD, NOTHING on base tables)
+SQL> SELECT table_name, privilege FROM dba_tab_privs WHERE grantee = 'APP_USER' ORDER BY 1, 2;
+
+TABLE_NAME                     PRIVILEGE
+------------------------------ ------------
+ARS_API                        EXECUTE
+ARS_SEC                        EXECUTE
+ARS_VPD                        EXECUTE
+V_APP_USERS                    SELECT
+V_COURSES                      SELECT
+V_COURSE_OFFERINGS             SELECT
+V_ENROLLMENTS                  SELECT
+V_GRADE_AUDIT                  SELECT
+V_GRADE_CHANGE_REQUESTS        SELECT
+V_LECTURERS                    SELECT
+V_SECURITY_EVENTS              SELECT
+V_STUDENTS                     SELECT
+
+12 rows selected.
+
+SQL> PROMPT ---- column-level privileges for APP_USER (expected: no rows)
+---- column-level privileges for APP_USER (expected: no rows)
+SQL> SELECT table_name, column_name, privilege FROM dba_col_privs WHERE grantee = 'APP_USER';
+
+no rows selected
+
+SQL> PROMPT ---- system privileges and roles of APP_USER (expected: CREATE SESSION only)
+---- system privileges and roles of APP_USER (expected: CREATE SESSION only)
+SQL> SELECT privilege FROM dba_sys_privs WHERE grantee = 'APP_USER';
+
+PRIVILEGE
+------------
+CREATE SESSI
+ON
+
+
+SQL> SELECT granted_role FROM dba_role_privs WHERE grantee = 'APP_USER';
+
+no rows selected
+
+SQL> 
+SQL> PROMPT ---- SR04: VPD policies
+---- SR04: VPD policies
+SQL> SELECT object_name, policy_name, pf_owner, function, sel, enable FROM dba_policies WHERE object_owner = 'ARS_OWNER' ORDER BY 1;
+
+OBJECT_NAME                    POLICY_NAME                  PF_OWNER     FUNCTION                 SEL ENA
+------------------------------ ---------------------------- ------------ ------------------------ --- ---
+ENROLLMENTS                    ARS_VPD_ENROLLMENTS          ARS_OWNER    ENROLLMENTS_PRED         YES YES
+GRADE_AUDIT                    ARS_VPD_GRADE_AUDIT          ARS_OWNER    AUDITOR_PRED             YES YES
+GRADE_CHANGE_REQUESTS          ARS_VPD_GCR                  ARS_OWNER    REGISTRAR_PRED           YES YES
+SECURITY_EVENTS                ARS_VPD_SEC_EVENTS           ARS_OWNER    AUDITOR_PRED             YES YES
+STUDENTS                       ARS_VPD_STUDENTS             ARS_OWNER    STUDENTS_PRED            YES YES
+
+SQL> 
+SQL> PROMPT ---- SR07: enabled Unified Auditing policies
+---- SR07: enabled Unified Auditing policies
+SQL> SELECT policy_name, success, failure FROM audit_unified_enabled_policies WHERE policy_name LIKE 'ARS%' ORDER BY 1;
+
+POLICY_NAME                  SUC FAI
+---------------------------- --- ---
+ARS_DATA_CHANGES_POL         YES YES
+ARS_LOGON_FAIL_POL           NO  YES
+ARS_USER_ADMIN_POL           YES YES
+
+SQL> PROMPT ---- SR07: FGA policy
+---- SR07: FGA policy
+SQL> SELECT object_name, policy_name, policy_column, enabled FROM dba_audit_policies WHERE object_schema = 'ARS_OWNER';
+
+OBJECT_NAME                    POLICY_NAME                  POLICY_COLUMN  ENA
+------------------------------ ---------------------------- -------------- ---
+STUDENTS                       ARS_FGA_NATIONAL_ID          NATIONAL_ID    YES
+
+SQL> 
+SQL> PROMPT ---- the four packages must be VALID, and there must be no invalid objects (expected: no rows for the second query)
+---- the four packages must be VALID, and there must be no invalid objects (expected: no rows for the second query)
+SQL> SELECT object_name, object_type, status FROM dba_objects WHERE owner = 'ARS_OWNER' AND object_name IN ('ARS_API','ARS_SEC','ARS_VPD','ARS_AUDIT_CTX') ORDER BY 1, 2;
+
+OBJECT_NAME                    OBJECT_TYPE             STATUS
+------------------------------ ----------------------- -------
+ARS_API                        PACKAGE                 VALID
+ARS_API                        PACKAGE BODY            VALID
+ARS_AUDIT_CTX                  PACKAGE                 VALID
+ARS_AUDIT_CTX                  PACKAGE BODY            VALID
+ARS_SEC                        PACKAGE                 VALID
+ARS_SEC                        PACKAGE BODY            VALID
+ARS_VPD                        PACKAGE                 VALID
+ARS_VPD                        PACKAGE BODY            VALID
+
+8 rows selected.
+
+SQL> PROMPT ---- invalid objects
+---- invalid objects
+SQL> SELECT object_name, object_type FROM dba_objects WHERE owner = 'ARS_OWNER' AND status <> 'VALID';
+
+no rows selected
+
+SQL> PROMPT ===== end of M3 database layer =====
+===== end of M3 database layer =====
+SQL> SPOOL OFF

@@ -1,0 +1,146 @@
+===== M4: TDE =====
+
+RUN_TIME
+----------------
+CONTAINER
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+2026-12-24 20:05
+CDB$ROOT
+
+
+
+
+
+
+
+
+
+
+---- 1. wallet location (restarts the database once if it is not set yet)
+WALLET_ROOT is already set: no restart needed.
+---- 2. keystore and master key
+---- diagnostics: parameters, the account running this script, and the wallet folder
+
+NAME
+--------------------------------------------------------------------------------
+VALUE
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+wallet_root
+C:\APP\ASUS\PRODUCT\26AI\ADMIN\FREE\WALLET
+
+tde_configuration
+KEYSTORE_CONFIGURATION=FILE
+
+
+
+
+
+System altered.
+
+
+keystore altered.
+
+
+keystore altered.
+
+
+keystore altered.
+
+
+    CON_ID WRL_TYPE             STATUS                         WALLET_TYPE
+---------- -------------------- ------------------------------ --------------------
+         1 FILE                 OPEN                           PASSWORD
+         2 FILE                 OPEN                           PASSWORD
+         3 FILE                 OPEN                           PASSWORD
+
+
+---- 3. encrypted tablespace and moving the data
+
+Session altered.
+
+ADMINISTER KEY MANAGEMENT SET KEYSTORE OPEN IDENTIFIED BY ***
+*
+ERROR at line 1:
+ORA-28354: Encryption wallet, auto login wallet, or HSM is already open.
+Help: https://docs.oracle.com/error-help/db/ora-28354/
+
+
+
+PL/SQL procedure successfully completed.
+
+
+User altered.
+
+
+PL/SQL procedure successfully completed.
+
+---- 4. auto-login keystore and restart (the database must open the keystore by itself)
+
+Session altered.
+
+
+keystore altered.
+
+Database closed.
+Database dismounted.
+ORACLE instance shut down.
+ORACLE instance started.
+
+Total System Global Area 1603649672 bytes
+Fixed Size                  5283976 bytes
+Variable Size             553648128 bytes
+Database Buffers         1040187392 bytes
+Redo Buffers                4530176 bytes
+Database mounted.
+Database opened.
+
+Pluggable database altered.
+
+---- 5. verification
+---- the keystore (expected: OPEN, type AUTOLOGIN after the restart)
+
+    CON_ID WRL_TYPE             STATUS                         WALLET_TYPE
+---------- -------------------- ------------------------------ --------------------
+         1 FILE                 OPEN                           AUTOLOGIN
+         2 FILE                 OPEN                           AUTOLOGIN
+         3 FILE                 OPEN                           AUTOLOGIN
+
+
+Session altered.
+
+---- tablespaces (expected: ARS_SECURE encrypted = YES)
+
+TABLESPACE_NAME                ENC
+------------------------------ ---
+ARS_SECURE                     YES
+USERS                          NO
+
+---- encryption algorithm
+
+NAME                           ENCRYPT
+------------------------------ -------
+ARS_SECURE                     AES256
+
+---- where the data lives (expected: every ARS_OWNER table and index in ARS_SECURE)
+
+TABLESPACE_NAME                    TABLES
+------------------------------ ----------
+ARS_SECURE                              9
+
+
+TABLESPACE_NAME                STATUS      INDEXES
+------------------------------ -------- ----------
+ARS_SECURE                     VALID            23
+
+---- LIMIT: TDE is transparent. An authorised database user still reads clear text
+
+STUDENT_ID NATIONAL_I
+---------- ----------
+       661 9900000001
+       662 9900000002
+       663 9900000003
+
+
+PL/SQL procedure successfully completed.
+
+===== end of TDE set-up =====

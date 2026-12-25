@@ -1,0 +1,8 @@
+---- T10: reads of national_id recorded by FGA in the last 15 minutes, per user
+---- (expected: reg01 appears; lec06 does NOT appear any more, because class lists use V_STUDENT_NAMES)
+
+CLIENT_IDENTIFIER       READS                                                                                                                                                                           
+------------------ ----------                                                                                                                                                                           
+lec06                       5                                                                                                                                                                           
+reg01                       9                                                                                                                                                                           
+
